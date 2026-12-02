@@ -3,6 +3,8 @@
 Capacity invariant (enforced under a single asyncio lock):
 
     zone.held_gib == sum(size_gib of every attempt with capacity_held=True)
+                  + sum(reserved_gib of every Expansion with
+                        reservation_active=True)
 
 An attempt reserves capacity the moment its create call is issued — while the
 create result is still pending, while a late volume is being deleted, and
@@ -13,6 +15,13 @@ while a bound volume exists. Capacity is released exactly once, and only when
 
 A successful bind never moves the ledger: the same reservation becomes the
 occupancy of the bound PVC/volume.
+
+In-place expansion of a bound PVC adds a second kind of reservation: at
+acceptance the delta ``target_gib - confirmed_cloud_size_gib`` is reserved in
+the bound volume's AZ. A cloud-expand failure refunds that exact reservation;
+a confirmed cloud expansion keeps it (the delta is now real cloud occupancy)
+and it is released together with the bound attempt when the volume deletion is
+confirmed. Filesystem growth never changes the ledger.
 """
 
 from __future__ import annotations
@@ -48,11 +57,82 @@ class DrillStateConflict(RuntimeError):
     """A transition is not legal for the drill's current state."""
 
 
+class ExpansionInProgress(DrillStateConflict):
+    """A bound volume has an expansion step still awaiting a cloud/fs receipt,
+    so deleting the volume (or starting another cloud expansion) is rejected."""
+
+    def __init__(self, message: str, pending: list[dict] | None = None):
+        super().__init__(message)
+        self.pending = pending or []
+
+
 @dataclass
 class ZoneLedger:
     name: str
     capacity_gib: int
     held_gib: int = 0
+
+
+@dataclass
+class Expansion:
+    """One in-place expansion request on a bound PVC/volume.
+
+    Two sequential receipts drive it:
+
+    ``cloud_expanding``  -> cloud ExpandVolume op pending
+        ``cloud_failed``  -> the delta reservation is refunded (terminal)
+        ``fs_expanding``  -> cloud confirmed at ``target_gib``; filesystem
+                             grow op pending (its own receipt may be retried)
+            ``completed``  -> filesystem confirmed at this request's target
+            ``fs_failed``  -> cloud capacity + reservation kept; the FS step
+                              can be retried with a fresh fex op
+
+    A newer expansion may be accepted while this record is ``fs_expanding``
+    (the cloud step is already confirmed); per volume only the cloud step is
+    serialised — at most one ``cloud_expanding`` record per volume.
+    """
+
+    id: str
+    drill_id: str
+    volume_id: str
+    zone: str
+    seq: int
+    target_gib: int
+    base_cloud_gib: int
+    reserved_gib: int
+    state: str = "cloud_expanding"
+    cloud_op_id: Optional[str] = None
+    fs_op_id: Optional[str] = None
+    fs_attempts: list[str] = field(default_factory=list)
+    fs_failures: int = 0
+    reservation_active: bool = True
+    last_error: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def touch(self) -> None:
+        self.updated_at = time.time()
+
+    def to_dict(self) -> dict:
+        return {
+            "expansion_id": self.id,
+            "drill_id": self.drill_id,
+            "volume_id": self.volume_id,
+            "zone": self.zone,
+            "seq": self.seq,
+            "target_gib": self.target_gib,
+            "base_cloud_gib": self.base_cloud_gib,
+            "reserved_gib": self.reserved_gib,
+            "state": self.state,
+            "cloud_op_id": self.cloud_op_id,
+            "fs_op_id": self.fs_op_id,
+            "fs_attempts": list(self.fs_attempts),
+            "fs_failures": self.fs_failures,
+            "reservation_active": self.reservation_active,
+            "last_error": self.last_error,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
 
 
 @dataclass
@@ -107,10 +187,18 @@ class Drill:
     bound_attempt_id: Optional[str] = None
     bound_volume_id: Optional[str] = None
     bound_zone: Optional[str] = None
+    # Confirmed capacities reported in drill detail. ``cloud_capacity_gib``
+    # moves only when a cloud expand receipt succeeds;
+    # ``pod_available_capacity_gib`` is the in-Pod filesystem size and is
+    # updated monotonically (max) by filesystem expand receipts so a stale
+    # older receipt can never make the available capacity regress.
+    cloud_capacity_gib: Optional[int] = None
+    pod_available_capacity_gib: Optional[int] = None
     failure_reason: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     attempts: list[Attempt] = field(default_factory=list)
+    expansions: list[Expansion] = field(default_factory=list)
     history: list[dict] = field(default_factory=list)
 
     def touch(self) -> None:
@@ -121,6 +209,12 @@ class Drill:
             if attempt.id == attempt_id:
                 return attempt
         raise DrillNotFound(f"attempt {attempt_id} not found on drill {self.id}")
+
+    def expansion_by_id(self, expansion_id: str) -> Expansion:
+        for expansion in self.expansions:
+            if expansion.id == expansion_id:
+                return expansion
+        raise DrillNotFound(f"expansion {expansion_id} not found on drill {self.id}")
 
     def latest_attempt(self) -> Attempt:
         return self.attempts[-1]
@@ -145,10 +239,13 @@ class Drill:
             "bound_attempt_id": self.bound_attempt_id,
             "bound_volume_id": self.bound_volume_id,
             "bound_zone": self.bound_zone,
+            "cloud_capacity_gib": self.cloud_capacity_gib,
+            "pod_available_capacity_gib": self.pod_available_capacity_gib,
             "failure_reason": self.failure_reason,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "attempts": [a.to_dict() for a in self.attempts],
+            "expansions": [e.to_dict() for e in self.expansions],
             "history": list(self.history),
         }
 
@@ -200,11 +297,26 @@ class Store:
                     if attempt.zone == name and attempt.capacity_held:
                         occupancy.append(
                             {
+                                "kind": "attempt",
                                 "drill_id": drill.id,
                                 "drill_name": drill.name,
                                 "attempt_id": attempt.id,
                                 "size_gib": attempt.size_gib,
                                 "attempt_state": attempt.state,
+                            }
+                        )
+                for expansion in drill.expansions:
+                    if expansion.zone == name and expansion.reservation_active:
+                        occupancy.append(
+                            {
+                                "kind": "expansion_reservation",
+                                "drill_id": drill.id,
+                                "drill_name": drill.name,
+                                "expansion_id": expansion.id,
+                                "volume_id": expansion.volume_id,
+                                "size_gib": expansion.reserved_gib,
+                                "expansion_state": expansion.state,
+                                "target_gib": expansion.target_gib,
                             }
                         )
             rows.append(
@@ -220,6 +332,13 @@ class Store:
 
     def ledger_totals(self) -> dict[str, int]:
         return {name: z.held_gib for name, z in self.zones.items()}
+
+    def get_expansion(self, expansion_id: str) -> Expansion:
+        for drill in self.drills.values():
+            for expansion in drill.expansions:
+                if expansion.id == expansion_id:
+                    return expansion
+        raise DrillNotFound(f"expansion {expansion_id} does not exist")
 
     # ------------------------------------------------------------- selection
     def _select_zone_locked(
@@ -270,6 +389,8 @@ class Store:
                     payload.create_timeout_seconds
                     or self.settings.create_timeout_seconds
                 ),
+                cloud_capacity_gib=size,
+                pod_available_capacity_gib=size,
             )
             self.drills[drill.id] = drill
             attempt = self._reserve_attempt_locked(drill, candidate, reason="initial")
@@ -394,11 +515,17 @@ class Store:
             attempt.state = "bound"
             attempt.volume_id = volume_id
             attempt.touch()
+            volume = self.cloud.volumes.get(volume_id)
+            confirmed_size = volume.size_gib if volume is not None else attempt.size_gib
             drill.status = "bound"
             drill.current_attempt_id = None
             drill.bound_attempt_id = attempt.id
             drill.bound_volume_id = volume_id
             drill.bound_zone = attempt.zone
+            # The freshly built cloud disk and the initial filesystem both
+            # report the requested PVC size.
+            drill.cloud_capacity_gib = confirmed_size
+            drill.pod_available_capacity_gib = confirmed_size
             drill.failure_reason = None
             drill.log(
                 "bound",
@@ -406,6 +533,8 @@ class Store:
                     "attempt_id": attempt.id,
                     "zone": attempt.zone,
                     "volume_id": volume_id,
+                    "cloud_capacity_gib": confirmed_size,
+                    "pod_available_capacity_gib": confirmed_size,
                     "pod": drill.pod,
                     "pvc": drill.pvc,
                 },
@@ -542,6 +671,16 @@ class Store:
                 raise DrillStateConflict(
                     f"drill {drill_id} is {drill.status}; only bound drills can be deleted"
                 )
+            pending = self._pending_expansion_receipts_locked(drill)
+            if pending:
+                steps = ", ".join(
+                    f"{item['step']} {item['op_id']}" for item in pending
+                )
+                raise ExpansionInProgress(
+                    f"drill {drill_id} has an expansion step awaiting a receipt "
+                    f"({steps}); resolve or retry it before deleting the volume",
+                    pending=pending,
+                )
             attempt = drill.attempt_by_id(drill.bound_attempt_id)  # type: ignore[arg-type]
             volume = self.cloud.volumes.get(attempt.volume_id or "")
             if volume is None:
@@ -575,10 +714,330 @@ class Store:
                 drill, attempt, "bound_volume_deleted_capacity_released",
                 {"volume_id": attempt.volume_id},
             )
+            # Every expansion delta still counted as occupancy belonged to this
+            # same volume; deleting the volume frees the whole grown size.
+            for expansion in drill.expansions:
+                self._release_expansion_reservation_locked(
+                    expansion,
+                    "expansion_occupancy_released_with_volume_delete",
+                    {"volume_id": expansion.volume_id},
+                )
             drill.log(
                 "drill_deleted",
                 {"attempt_id": attempt_id, "volume_id": attempt.volume_id},
             )
+
+    # ------------------------------------------------------------- expansions
+    def _pending_expansion_receipts_locked(self, drill: Drill) -> list[dict]:
+        """Return expansion steps whose cloud/fs operation is still pending.
+
+        State flags are authoritative under the lock; the cloud op status is
+        checked too so a receipt that was resolved but whose watcher has not
+        yet advanced the record is still reported conservatively.
+        """
+        pending: list[dict] = []
+        for exp in drill.expansions:
+            if exp.state == "cloud_expanding":
+                cop = self.cloud.expand_ops.get(exp.cloud_op_id or "")
+                if cop is None or cop.status == "pending":
+                    pending.append(
+                        {
+                            "expansion_id": exp.id,
+                            "step": "cloud_expand",
+                            "op_id": exp.cloud_op_id,
+                            "target_gib": exp.target_gib,
+                        }
+                    )
+            elif exp.state == "fs_expanding":
+                fop = self.cloud.fs_expand_ops.get(exp.fs_op_id or "")
+                if fop is None or fop.status == "pending":
+                    pending.append(
+                        {
+                            "expansion_id": exp.id,
+                            "step": "fs_expand",
+                            "op_id": exp.fs_op_id,
+                            "target_gib": exp.target_gib,
+                        }
+                    )
+        return pending
+
+    async def submit_expansion(self, drill_id: str, target_gib: int) -> Expansion:
+        """Accept an in-place expansion on a bound PVC.
+
+        Under the same lock: verify the drill/volume state, enforce the
+        one-cloud-expand-in-flight rule per volume, compute the delta against
+        the *confirmed* cloud size, reserve it in the AZ ledger and issue the
+        cloud ExpandVolume operation.
+        """
+        async with self.lock:
+            drill = self.get_drill(drill_id)
+            if drill.status != "bound":
+                raise DrillStateConflict(
+                    f"drill {drill_id} is {drill.status}; "
+                    "only a bound PVC can be expanded in place"
+                )
+            attempt = drill.attempt_by_id(drill.bound_attempt_id)  # type: ignore[arg-type]
+            volume = self.cloud.volumes.get(attempt.volume_id or "")
+            if volume is None:
+                raise DrillStateConflict(
+                    f"bound volume {attempt.volume_id} missing from cloud"
+                )
+            if volume.state == "deleted":
+                raise DrillStateConflict(
+                    f"bound volume {volume.id} is deleted; cannot expand"
+                )
+
+            # At most one cloud-disk expansion in flight per volume. A newer
+            # request may overlap an *earlier* expansion that is already at
+            # the filesystem-wait stage (its cloud op is terminal).
+            for exp in drill.expansions:
+                if exp.volume_id != volume.id or exp.state != "cloud_expanding":
+                    continue
+                cop = self.cloud.expand_ops.get(exp.cloud_op_id or "")
+                if cop is None or cop.status == "pending":
+                    raise ExpansionInProgress(
+                        f"volume {volume.id} already has a cloud expansion "
+                        f"{exp.id} ({exp.cloud_op_id}) in flight to "
+                        f"{exp.target_gib} GiB; wait for its receipt before "
+                        "submitting another cloud expansion",
+                        pending=[
+                            {
+                                "expansion_id": exp.id,
+                                "step": "cloud_expand",
+                                "op_id": exp.cloud_op_id,
+                                "target_gib": exp.target_gib,
+                            }
+                        ],
+                    )
+
+            confirmed_cloud = volume.size_gib
+            if target_gib <= confirmed_cloud:
+                raise ValueError(
+                    f"target_gib={target_gib} must be greater than the confirmed "
+                    f"cloud capacity {confirmed_cloud} GiB of volume {volume.id}; "
+                    "in-place expansion only grows the disk"
+                )
+
+            reserved = target_gib - confirmed_cloud
+            zone = self.zones.get(drill.bound_zone or "")
+            if zone is None:
+                raise DrillStateConflict(
+                    f"bound zone {drill.bound_zone} is not in the zone ledger"
+                )
+            if zone.held_gib + reserved > zone.capacity_gib:
+                raise CapacityError(
+                    f"zone {zone.name} has only "
+                    f"{zone.capacity_gib - zone.held_gib} GiB free after existing "
+                    f"reservations; expansion delta {reserved} GiB does not fit",
+                    zone_free=self._free_map_locked(),
+                )
+
+            zone.held_gib += reserved
+            expansion = Expansion(
+                id=_new_id("exr"),
+                drill_id=drill.id,
+                volume_id=volume.id,
+                zone=zone.name,
+                seq=len(drill.expansions) + 1,
+                target_gib=target_gib,
+                base_cloud_gib=confirmed_cloud,
+                reserved_gib=reserved,
+                state="cloud_expanding",
+            )
+            cop = self.cloud.start_expand(
+                volume, target_gib, expansion_id=expansion.id
+            )
+            expansion.cloud_op_id = cop.id
+            drill.expansions.append(expansion)
+            drill.log(
+                "expansion_submitted",
+                {
+                    "expansion_id": expansion.id,
+                    "volume_id": volume.id,
+                    "zone": zone.name,
+                    "target_gib": target_gib,
+                    "confirmed_cloud_gib": confirmed_cloud,
+                    "reserved_delta_gib": reserved,
+                    "cloud_op_id": cop.id,
+                    "zone_held_gib_after": zone.held_gib,
+                },
+            )
+            expansion.touch()
+            return expansion
+
+    async def confirm_expansion_cloud_succeeded(self, expansion_id: str):
+        """Cloud expand receipt succeeded: adopt the new cloud size and issue
+        the filesystem grow operation for the expansion's own target.
+
+        The fex op is created while holding the lock so no DELETE can observe
+        the record in a state where the cloud step is done but no FS receipt
+        is yet registered. Returns the new FsExpandOperation.
+        """
+        async with self.lock:
+            expansion = self.get_expansion(expansion_id)
+            drill = self.get_drill(expansion.drill_id)
+            if expansion.state != "cloud_expanding":
+                # Already advanced (e.g. duplicate watcher); return the current
+                # fs op when present.
+                fop = self.cloud.fs_expand_ops.get(expansion.fs_op_id or "")
+                return fop
+            volume = self.cloud.volumes.get(expansion.volume_id)
+            if volume is None:
+                raise DrillStateConflict(
+                    f"expansion {expansion_id}: volume {expansion.volume_id} missing"
+                )
+            fop = self.cloud.start_fs_expand(
+                volume, expansion.target_gib, expansion_id=expansion.id
+            )
+            expansion.fs_op_id = fop.id
+            expansion.fs_attempts.append(fop.id)
+            expansion.state = "fs_expanding"
+            expansion.last_error = None
+            expansion.touch()
+            drill.cloud_capacity_gib = expansion.target_gib
+            drill.log(
+                "expansion_cloud_confirmed",
+                {
+                    "expansion_id": expansion.id,
+                    "cloud_op_id": expansion.cloud_op_id,
+                    "volume_id": expansion.volume_id,
+                    "cloud_capacity_gib": expansion.target_gib,
+                    "fs_op_id": fop.id,
+                    "note": "cloud disk at target; filesystem expansion now started",
+                },
+            )
+            return fop
+
+    async def confirm_expansion_cloud_failed(
+        self, expansion_id: str, error: str | None
+    ) -> None:
+        """Cloud expand definitively failed: refund this expansion's delta."""
+        async with self.lock:
+            expansion = self.get_expansion(expansion_id)
+            drill = self.get_drill(expansion.drill_id)
+            if expansion.state == "cloud_failed":
+                return
+            expansion.state = "cloud_failed"
+            expansion.last_error = error
+            expansion.touch()
+            self._release_expansion_reservation_locked(
+                expansion,
+                "expansion_cloud_failed_reservation_refunded",
+                {"cloud_op_id": expansion.cloud_op_id, "error": error},
+            )
+            drill.log(
+                "expansion_cloud_failed",
+                {
+                    "expansion_id": expansion.id,
+                    "cloud_op_id": expansion.cloud_op_id,
+                    "target_gib": expansion.target_gib,
+                    "reserved_gib": expansion.reserved_gib,
+                    "error": error,
+                    "note": "delta reservation refunded; confirmed cloud size unchanged",
+                },
+            )
+
+    async def confirm_expansion_fs_succeeded(
+        self, expansion_id: str, fs_op_id: str, target_gib: int
+    ) -> None:
+        """Filesystem grow receipt succeeded.
+
+        The receipt confirms only the target of *this* operation; the drill's
+        Pod-visible capacity moves monotonically so a stale older receipt can
+        never roll the reported capacity back.
+        """
+        async with self.lock:
+            expansion = self.get_expansion(expansion_id)
+            drill = self.get_drill(expansion.drill_id)
+            expansion.state = "completed"
+            expansion.fs_op_id = fs_op_id
+            expansion.last_error = None
+            expansion.touch()
+            previous = drill.pod_available_capacity_gib or drill.size_gib
+            new_capacity = max(previous, target_gib)
+            drill.pod_available_capacity_gib = new_capacity
+            drill.log(
+                "expansion_filesystem_confirmed",
+                {
+                    "expansion_id": expansion.id,
+                    "fs_op_id": fs_op_id,
+                    "confirmed_target_gib": target_gib,
+                    "pod_available_capacity_gib": new_capacity,
+                    "previous_pod_capacity_gib": previous,
+                    "note": (
+                        "receipt confirms this request's target; displayed "
+                        "capacity is monotonic and never regresses"
+                    ),
+                },
+            )
+
+    async def confirm_expansion_fs_failed(
+        self, expansion_id: str, fs_op_id: str, error: str | None
+    ) -> None:
+        """Filesystem grow failed: keep the confirmed cloud size and the
+        reservation/occupancy; the FS step is retryable on its own."""
+        async with self.lock:
+            expansion = self.get_expansion(expansion_id)
+            drill = self.get_drill(expansion.drill_id)
+            if expansion.state == "completed":
+                return
+            expansion.state = "fs_failed"
+            expansion.fs_op_id = fs_op_id
+            expansion.fs_failures += 1
+            expansion.last_error = error
+            expansion.touch()
+            drill.log(
+                "expansion_filesystem_failed",
+                {
+                    "expansion_id": expansion.id,
+                    "fs_op_id": fs_op_id,
+                    "fs_failures": expansion.fs_failures,
+                    "target_gib": expansion.target_gib,
+                    "cloud_capacity_gib": drill.cloud_capacity_gib,
+                    "error": error,
+                    "note": "confirmed cloud capacity and reservation retained; "
+                    "retry the filesystem expansion separately",
+                },
+            )
+
+    async def retry_expansion_fs(self, drill_id: str, expansion_id: str) -> Expansion:
+        """Start a fresh filesystem grow op for a ``fs_failed`` expansion."""
+        async with self.lock:
+            drill = self.get_drill(drill_id)
+            if drill.status != "bound":
+                raise DrillStateConflict(
+                    f"drill {drill_id} is {drill.status}; filesystem retry is "
+                    "only allowed while the bound PVC is still in use"
+                )
+            expansion = drill.expansion_by_id(expansion_id)
+            if expansion.state != "fs_failed":
+                raise DrillStateConflict(
+                    f"expansion {expansion_id} is {expansion.state}; "
+                    "only a filesystem-failed expansion can retry its FS step"
+                )
+            volume = self.cloud.volumes.get(expansion.volume_id)
+            if volume is None:
+                raise DrillStateConflict(
+                    f"bound volume {expansion.volume_id} missing from cloud"
+                )
+            fop = self.cloud.start_fs_expand(
+                volume, expansion.target_gib, expansion_id=expansion.id
+            )
+            expansion.fs_op_id = fop.id
+            expansion.fs_attempts.append(fop.id)
+            expansion.state = "fs_expanding"
+            expansion.last_error = None
+            expansion.touch()
+            drill.log(
+                "expansion_fs_retry_started",
+                {
+                    "expansion_id": expansion.id,
+                    "fs_op_id": fop.id,
+                    "fs_attempt": len(expansion.fs_attempts),
+                    "target_gib": expansion.target_gib,
+                },
+            )
+            return expansion
 
     # ------------------------------------------------------------- ledger core
     def _release_capacity_locked(
@@ -604,6 +1063,31 @@ class Store:
         if detail:
             payload.update(detail)
         drill.log(event, payload)
+
+    def _release_expansion_reservation_locked(
+        self,
+        expansion: Expansion,
+        event: str,
+        detail: dict | None = None,
+    ) -> None:
+        if not expansion.reservation_active:
+            return
+        expansion.reservation_active = False
+        zone = self.zones[expansion.zone]
+        zone.held_gib -= expansion.reserved_gib
+        if zone.held_gib < 0:  # invariant guard; never expected
+            zone.held_gib = 0
+        drill = self.drills.get(expansion.drill_id)
+        payload = {
+            "expansion_id": expansion.id,
+            "zone": expansion.zone,
+            "reserved_gib": expansion.reserved_gib,
+            "zone_held_gib_after": zone.held_gib,
+        }
+        if detail:
+            payload.update(detail)
+        if drill is not None:
+            drill.log(event, payload)
 
     # ------------------------------------------------------------------- reset
     async def reset(self) -> None:

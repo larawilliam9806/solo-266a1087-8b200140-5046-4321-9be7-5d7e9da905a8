@@ -225,6 +225,6 @@ cat <<'EOF'
     -H 'Content-Type: application/json' \
     -d '{"size_gib":10,"create_timeout_seconds":1.0,"late_success_delay_seconds":2.2}'
 
-  # Full automated assertions (47+ checks, spawns its own server):
+  # Full automated assertions (129 checks, incl. Phase 7 expansion, spawns its own server):
   python3 scripts/selftest.py --spawn
 EOF

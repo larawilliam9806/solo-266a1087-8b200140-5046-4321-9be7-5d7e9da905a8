@@ -46,8 +46,13 @@ app = FastAPI(
     description=(
         "FastAPI drill for stateful-Pod PVC provisioning with two capped AZs, "
         "capacity-held-during-wait, timeout failover, and guaranteed cleanup "
-        "of volumes built by superseded attempts. The `/control` plane drives "
-        "local fake-cloud create/delete results."
+        "of volumes built by superseded attempts. It also supports in-place "
+        "PVC expansion on bound volumes with two simulated receipts (cloud "
+        "ExpandVolume then in-Pod filesystem grow), delta reservation against "
+        "the confirmed cloud size, interleaved larger targets, refund on cloud "
+        "failure, standalone filesystem retry, and 409 delete conflicts while "
+        "any receipt is pending. The `/control` plane drives local fake-cloud "
+        "create/delete/expand results."
     ),
     version=__version__,
     lifespan=lifespan,
@@ -115,14 +120,20 @@ async def index(request: Request) -> dict:
             "get_drill": "GET /api/v1/drills/{id}",
             "list_drills": "GET /api/v1/drills",
             "delete_drill": "DELETE /api/v1/drills/{id}",
+            "expand_pvc": "POST /api/v1/drills/{id}/expansions",
+            "retry_fs_expansion": "POST /api/v1/drills/{id}/expansions/{exp_id}/retry-fs",
             "volumes": "GET /api/v1/volumes",
         },
         "control": {
             "policy": "GET/PUT /control/policy",
             "resolve_create": "POST /control/create-ops/{op_id}/resolve",
             "resolve_delete": "POST /control/delete-ops/{op_id}/resolve",
+            "resolve_expand": "POST /control/expand-ops/{op_id}/resolve",
+            "resolve_fs_expand": "POST /control/fs-expand-ops/{op_id}/resolve",
             "list_create_ops": "GET /control/create-ops",
             "list_delete_ops": "GET /control/delete-ops",
+            "list_expand_ops": "GET /control/expand-ops",
+            "list_fs_expand_ops": "GET /control/fs-expand-ops",
             "reset": "POST /control/reset",
             "late_switch_scenario": "POST /control/scenarios/late-switch",
             "snapshot": "GET /control/snapshot",

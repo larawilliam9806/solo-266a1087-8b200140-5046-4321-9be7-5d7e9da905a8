@@ -9,17 +9,30 @@ from fastapi import APIRouter, Request
 
 from .container import Runtime
 from .errors import ApiError
-from .provisioner import submit_drill, watch_bound_deletion
+from .provisioner import (
+    retry_fs_expansion,
+    submit_drill,
+    submit_expansion,
+    watch_bound_deletion,
+)
 from .scenario import run_late_switch_scenario
 from .schemas import (
     CreateOpResolve,
     DeleteOpResolve,
+    ExpandOpResolve,
+    ExpansionCreate,
+    FsExpandOpResolve,
     DrillCreate,
     LateSwitchScenarioRequest,
     PolicyUpdate,
 )
 from .simcloud import CloudConflict
-from .store import CapacityError, DrillNotFound, DrillStateConflict
+from .store import (
+    CapacityError,
+    DrillNotFound,
+    DrillStateConflict,
+    ExpansionInProgress,
+)
 
 api_router = APIRouter(prefix="/api/v1", tags=["drills"])
 control_router = APIRouter(prefix="/control", tags=["simulation-control"])
@@ -91,6 +104,13 @@ async def delete_drill(drill_id: str, request: Request) -> dict:
         drill, attempt, dop, created_new = await rt.store.begin_drill_deletion(drill_id)
     except DrillNotFound as exc:
         raise ApiError(404, "DRILL_NOT_FOUND", f"drill {drill_id} does not exist") from exc
+    except ExpansionInProgress as exc:
+        raise ApiError(
+            409,
+            "EXPANSION_IN_PROGRESS",
+            str(exc),
+            details={"pending_expansions": exc.pending},
+        ) from exc
     except DrillStateConflict as exc:
         raise ApiError(409, "DRILL_NOT_BOUND", str(exc)) from exc
 
@@ -99,6 +119,61 @@ async def delete_drill(drill_id: str, request: Request) -> dict:
             watch_bound_deletion(rt, drill.id, attempt.id, dop.id)
         )
     return {"drill": drill.to_dict(), "message": "bound volume deletion started"}
+
+
+# --------------------------------------------------------------- expansions
+@api_router.post(
+    "/drills/{drill_id}/expansions",
+    status_code=201,
+    summary="Submit an in-place capacity expansion for a bound PVC",
+)
+async def create_expansion(
+    drill_id: str, body: ExpansionCreate, request: Request
+) -> dict:
+    rt = _rt(request)
+    try:
+        expansion = await submit_expansion(rt, drill_id, body.target_gib)
+    except DrillNotFound as exc:
+        raise ApiError(404, "DRILL_NOT_FOUND", f"drill {drill_id} does not exist") from exc
+    except ExpansionInProgress as exc:
+        raise ApiError(
+            409,
+            "EXPANSION_IN_PROGRESS",
+            str(exc),
+            details={"pending_expansions": exc.pending},
+        ) from exc
+    except DrillStateConflict as exc:
+        raise ApiError(409, "DRILL_STATE_CONFLICT", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_REQUEST", str(exc)) from exc
+    except CapacityError as exc:
+        raise ApiError(
+            409,
+            "NO_CAPACITY",
+            str(exc),
+            details={"zone_free_gib": exc.zone_free},
+        ) from exc
+    drill = rt.store.get_drill(drill_id)
+    return {"expansion": expansion.to_dict(), "drill": drill.to_dict()}
+
+
+@api_router.post(
+    "/drills/{drill_id}/expansions/{expansion_id}/retry-fs",
+    status_code=200,
+    summary="Retry the filesystem expansion step of a failed expansion",
+)
+async def retry_expansion_fs_route(
+    drill_id: str, expansion_id: str, request: Request
+) -> dict:
+    rt = _rt(request)
+    try:
+        expansion = await retry_fs_expansion(rt, drill_id, expansion_id)
+    except DrillNotFound as exc:
+        raise ApiError(404, "EXPANSION_NOT_FOUND", str(exc)) from exc
+    except DrillStateConflict as exc:
+        raise ApiError(409, "EXPANSION_STATE_CONFLICT", str(exc)) from exc
+    return {"expansion": expansion.to_dict(),
+            "message": "filesystem expansion retry started"}
 
 
 # ------------------------------------------------------------------- volumes
@@ -187,6 +262,66 @@ async def reset_state(request: Request) -> dict:
     return {"reset": True, "zones": rt.store.zone_snapshot()}
 
 
+@control_router.get("/expand-ops", summary="List cloud disk expansion operations")
+async def list_expand_ops(request: Request, status: str | None = None) -> dict:
+    ops = list(_rt(request).cloud.expand_ops.values())
+    if status:
+        ops = [op for op in ops if op.status == status]
+    return {
+        "expand_operations": [op.to_dict() for op in sorted(ops, key=lambda o: o.created_at)]
+    }
+
+
+@control_router.get("/fs-expand-ops", summary="List in-Pod filesystem expansion operations")
+async def list_fs_expand_ops(request: Request, status: str | None = None) -> dict:
+    ops = list(_rt(request).cloud.fs_expand_ops.values())
+    if status:
+        ops = [op for op in ops if op.status == status]
+    return {
+        "fs_expand_operations": [
+            op.to_dict() for op in sorted(ops, key=lambda o: o.created_at)
+        ]
+    }
+
+
+@control_router.post(
+    "/expand-ops/{op_id}/resolve",
+    summary="Control a cloud disk expansion result: succeeded or failed",
+)
+async def resolve_expand_op(
+    op_id: str, body: ExpandOpResolve, request: Request
+) -> dict:
+    rt = _rt(request)
+    try:
+        op = rt.cloud.resolve_expand(op_id, body.outcome, body.error)
+    except KeyError as exc:
+        raise ApiError(404, "EXPAND_OP_NOT_FOUND", f"expand operation {op_id} not found") from exc
+    except CloudConflict as exc:
+        raise ApiError(409, "OP_ALREADY_RESOLVED", str(exc)) from exc
+    volume = rt.cloud.volumes.get(op.volume_id)
+    return {
+        "operation": op.to_dict(),
+        "volume": volume.to_dict() if volume else None,
+    }
+
+
+@control_router.post(
+    "/fs-expand-ops/{op_id}/resolve",
+    summary="Control an in-Pod filesystem expansion result: succeeded or failed",
+)
+async def resolve_fs_expand_op(
+    op_id: str, body: FsExpandOpResolve, request: Request
+) -> dict:
+    rt = _rt(request)
+    try:
+        op = rt.cloud.resolve_fs_expand(op_id, body.outcome, body.error)
+    except KeyError as exc:
+        raise ApiError(404, "FS_EXPAND_OP_NOT_FOUND", f"filesystem expand operation {op_id} not found") from exc
+    except CloudConflict as exc:
+        raise ApiError(409, "OP_ALREADY_RESOLVED", str(exc)) from exc
+    return {"operation": op.to_dict()}
+
+
 @control_router.get("/snapshot", summary="Full debug snapshot of the drill runtime")
 async def snapshot(request: Request) -> dict:
     rt = _rt(request)
@@ -203,6 +338,8 @@ async def snapshot(request: Request) -> dict:
         "volumes": [v.to_dict() for v in rt.cloud.volumes.values()],
         "create_operations": [o.to_dict() for o in rt.cloud.create_ops.values()],
         "delete_operations": [o.to_dict() for o in rt.cloud.delete_ops.values()],
+        "expand_operations": [o.to_dict() for o in rt.cloud.expand_ops.values()],
+        "fs_expand_operations": [o.to_dict() for o in rt.cloud.fs_expand_ops.values()],
     }
 
 

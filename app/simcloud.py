@@ -81,6 +81,66 @@ class DeleteOperation:
 
 
 @dataclass
+class ExpandOperation:
+    """First expansion receipt: cloud disk ExpandVolume (size only grows)."""
+
+    id: str
+    volume_id: str
+    zone: str
+    source_gib: int
+    target_gib: int
+    created_at: float
+    expansion_id: Optional[str] = None
+    status: str = "pending"  # pending | succeeded | failed
+    error: Optional[str] = None
+    resolved_at: Optional[float] = None
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "kind": "cloud_expand",
+            "expansion_id": self.expansion_id,
+            "volume_id": self.volume_id,
+            "zone": self.zone,
+            "source_gib": self.source_gib,
+            "target_gib": self.target_gib,
+            "status": self.status,
+            "error": self.error,
+            "created_at": self.created_at,
+            "resolved_at": self.resolved_at,
+        }
+
+
+@dataclass
+class FsExpandOperation:
+    """Second expansion receipt: in-Pod filesystem grow (resize2fs/xfs_growfs)."""
+
+    id: str
+    volume_id: str
+    target_gib: int
+    created_at: float
+    expansion_id: Optional[str] = None
+    status: str = "pending"  # pending | succeeded | failed
+    error: Optional[str] = None
+    resolved_at: Optional[float] = None
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "kind": "fs_expand",
+            "expansion_id": self.expansion_id,
+            "volume_id": self.volume_id,
+            "target_gib": self.target_gib,
+            "status": self.status,
+            "error": self.error,
+            "created_at": self.created_at,
+            "resolved_at": self.resolved_at,
+        }
+
+
+@dataclass
 class Volume:
     id: str
     zone: str
@@ -119,6 +179,8 @@ class SimCloud:
         self.policy = policy or PolicyUpdate()
         self.create_ops: dict[str, CreateOperation] = {}
         self.delete_ops: dict[str, DeleteOperation] = {}
+        self.expand_ops: dict[str, ExpandOperation] = {}
+        self.fs_expand_ops: dict[str, FsExpandOperation] = {}
         self.volumes: dict[str, Volume] = {}
         self._auto_tasks: set[asyncio.Task] = set()
 
@@ -260,6 +322,139 @@ class SimCloud:
         dop.event.set()
         return dop
 
+    # ----------------------------------------------------------- expand path
+    def start_expand(
+        self, volume: Volume, target_gib: int, expansion_id: str | None = None
+    ) -> ExpandOperation:
+        """Start a cloud-disk resize. The volume's confirmed size only moves
+        when the operation is resolved ``succeeded``."""
+        if volume.state == "deleted":
+            raise CloudConflict(f"volume {volume.id} is already deleted")
+        if target_gib <= volume.size_gib:
+            raise ValueError(
+                f"expand target {target_gib} GiB must exceed confirmed cloud size "
+                f"{volume.size_gib} GiB of volume {volume.id}"
+            )
+        op = ExpandOperation(
+            id=_new_id("cex"),
+            volume_id=volume.id,
+            zone=volume.zone,
+            source_gib=volume.size_gib,
+            target_gib=target_gib,
+            created_at=time.time(),
+            expansion_id=expansion_id,
+        )
+        self.expand_ops[op.id] = op
+        self._schedule_auto_expand(op)
+        return op
+
+    def _schedule_auto_expand(self, op: ExpandOperation) -> None:
+        policy = self.policy
+        if policy.expand_mode == "manual":
+            return
+
+        async def _auto_resolve() -> None:
+            try:
+                await asyncio.sleep(policy.expand_delay_seconds)
+                if op.status != "pending":
+                    return
+                if policy.expand_mode == "success":
+                    self.resolve_expand(op.id, "succeeded")
+                else:
+                    self.resolve_expand(
+                        op.id, "failed",
+                        error="simulated cloud expand failure (auto policy)",
+                    )
+            except asyncio.CancelledError:
+                raise
+
+        self._spawn_auto(_auto_resolve())
+
+    def resolve_expand(
+        self, op_id: str, outcome: str, error: str | None = None
+    ) -> ExpandOperation:
+        op = self.expand_ops.get(op_id)
+        if op is None:
+            raise KeyError(op_id)
+        if op.status != "pending":
+            raise CloudConflict(
+                f"expand operation {op_id} already resolved as {op.status}"
+            )
+        op.resolved_at = time.time()
+        volume = self.volumes.get(op.volume_id)
+        if outcome == "succeeded":
+            op.status = "succeeded"
+            # The cloud disk now reports the larger confirmed capacity.
+            if volume is not None:
+                volume.size_gib = op.target_gib
+        elif outcome == "failed":
+            op.status = "failed"
+            op.error = error or "simulated cloud expand failure"
+            # Confirmed cloud capacity stays at source_gib; the caller refunds
+            # the delta reservation.
+        else:  # pragma: no cover - guarded by schema Literal
+            raise ValueError(f"unknown expand outcome {outcome!r}")
+        op.event.set()
+        return op
+
+    def start_fs_expand(
+        self, volume: Volume, target_gib: int, expansion_id: str | None = None
+    ) -> FsExpandOperation:
+        """Start the in-Pod filesystem grow (second receipt of an expansion)."""
+        op = FsExpandOperation(
+            id=_new_id("fex"),
+            volume_id=volume.id,
+            target_gib=target_gib,
+            created_at=time.time(),
+            expansion_id=expansion_id,
+        )
+        self.fs_expand_ops[op.id] = op
+        self._schedule_auto_fs_expand(op)
+        return op
+
+    def _schedule_auto_fs_expand(self, op: FsExpandOperation) -> None:
+        policy = self.policy
+        if policy.fs_expand_mode == "manual":
+            return
+
+        async def _auto_resolve() -> None:
+            try:
+                await asyncio.sleep(policy.fs_expand_delay_seconds)
+                if op.status != "pending":
+                    return
+                if policy.fs_expand_mode == "success":
+                    self.resolve_fs_expand(op.id, "succeeded")
+                else:
+                    self.resolve_fs_expand(
+                        op.id, "failed",
+                        error="simulated filesystem expand failure (auto policy)",
+                    )
+            except asyncio.CancelledError:
+                raise
+
+        self._spawn_auto(_auto_resolve())
+
+    def resolve_fs_expand(
+        self, op_id: str, outcome: str, error: str | None = None
+    ) -> FsExpandOperation:
+        op = self.fs_expand_ops.get(op_id)
+        if op is None:
+            raise KeyError(op_id)
+        if op.status != "pending":
+            raise CloudConflict(
+                f"filesystem expand operation {op_id} already resolved as {op.status}"
+            )
+        op.resolved_at = time.time()
+        if outcome == "succeeded":
+            op.status = "succeeded"
+        elif outcome == "failed":
+            op.status = "failed"
+            op.error = error or "simulated filesystem expand failure"
+        else:  # pragma: no cover - guarded by schema Literal
+            raise ValueError(f"unknown fs expand outcome {outcome!r}")
+        op.event.set()
+        return op
+
     # ------------------------------------------------------------------- reset
     async def areset(self) -> None:
         tasks = list(self._auto_tasks)
@@ -270,4 +465,6 @@ class SimCloud:
         self._auto_tasks.clear()
         self.create_ops.clear()
         self.delete_ops.clear()
+        self.expand_ops.clear()
+        self.fs_expand_ops.clear()
         self.volumes.clear()

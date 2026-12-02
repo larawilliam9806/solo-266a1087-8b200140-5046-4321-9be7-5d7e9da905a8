@@ -23,7 +23,7 @@ import logging
 
 from .container import Runtime
 from .schemas import DrillCreate
-from .store import Attempt, Drill
+from .store import Attempt, Drill, Expansion
 
 logger = logging.getLogger("disk-drill.provisioner")
 
@@ -39,6 +39,100 @@ async def submit_drill(rt: Runtime, payload: DrillCreate) -> Drill:
     drill = await rt.store.create_drill(payload)
     rt.store.spawn(run_supervisor(rt, drill.id))
     return drill
+
+
+# ------------------------------------------------------------- expansions
+async def submit_expansion(rt: Runtime, drill_id: str, target_gib: int) -> Expansion:
+    """Accept an in-place expansion and arm its two-receipt watcher."""
+    expansion = await rt.store.submit_expansion(drill_id, target_gib)
+    rt.store.spawn(watch_expansion_cloud(rt, expansion.id))
+    return expansion
+
+
+async def retry_fs_expansion(
+    rt: Runtime, drill_id: str, expansion_id: str
+) -> Expansion:
+    """Start a fresh filesystem-expand receipt for a failed FS step."""
+    expansion = await rt.store.retry_expansion_fs(drill_id, expansion_id)
+    fop = rt.cloud.fs_expand_ops[expansion.fs_op_id]  # type: ignore[index]
+    rt.store.spawn(watch_fs_expansion(rt, expansion.id, fop))
+    return expansion
+
+
+async def watch_expansion_cloud(rt: Runtime, expansion_id: str) -> None:
+    """Drive the first receipt (cloud ExpandVolume) of an expansion.
+
+    On cloud failure the store refunds the delta reservation and the request
+    ends terminal (the caller submits a new expansion to try again). On cloud
+    success the store adopts the confirmed cloud size and creates the
+    filesystem grow op; this watcher then follows that second receipt.
+    """
+    store = rt.store
+    cloud = rt.cloud
+    try:
+        expansion = store.get_expansion(expansion_id)
+        cop = cloud.expand_ops[expansion.cloud_op_id]  # type: ignore[index]
+        await cop.event.wait()
+
+        if cop.status == "failed":
+            logger.info(
+                "expansion %s cloud expand %s to %s GiB failed: %s; "
+                "refunding %s GiB reservation",
+                expansion_id, cop.id, cop.target_gib, cop.error,
+                expansion.reserved_gib,
+            )
+            await store.confirm_expansion_cloud_failed(expansion_id, cop.error)
+            return
+
+        logger.info(
+            "expansion %s cloud expand %s confirmed at %s GiB for volume %s; "
+            "starting filesystem grow",
+            expansion_id, cop.id, cop.target_gib, expansion.volume_id,
+        )
+        fop = await store.confirm_expansion_cloud_succeeded(expansion_id)
+        if fop is None:
+            return
+        await watch_fs_expansion(rt, expansion_id, fop)
+    except asyncio.CancelledError:
+        logger.info("expansion watcher %s cancelled", expansion_id)
+        raise
+    except Exception:  # noqa: BLE001 - keep the API observable
+        logger.exception("expansion cloud watcher crashed for %s", expansion_id)
+
+
+async def watch_fs_expansion(rt: Runtime, expansion_id: str, fop) -> None:
+    """Drive the second receipt (in-Pod filesystem grow).
+
+    A success confirms only this op's target; the store keeps the drill's
+    reported Pod capacity monotonic. A failure leaves the confirmed cloud
+    capacity and reservation in place and marks the expansion ``fs_failed``
+    so the FS step can be retried via the API.
+    """
+    store = rt.store
+    try:
+        await fop.event.wait()
+        if fop.status == "succeeded":
+            await store.confirm_expansion_fs_succeeded(
+                expansion_id, fop.id, fop.target_gib
+            )
+            logger.info(
+                "expansion %s filesystem grow %s to %s GiB confirmed",
+                expansion_id, fop.id, fop.target_gib,
+            )
+        else:
+            await store.confirm_expansion_fs_failed(
+                expansion_id, fop.id, fop.error
+            )
+            logger.warning(
+                "expansion %s filesystem grow %s to %s GiB failed: %s; "
+                "cloud capacity/occupancy retained, FS retry available",
+                expansion_id, fop.id, fop.target_gib, fop.error,
+            )
+    except asyncio.CancelledError:
+        logger.info("fs expansion watcher for %s cancelled", expansion_id)
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("fs expansion watcher crashed for %s", expansion_id)
 
 
 async def _wait_create_outcome(op, timeout_seconds: float) -> str:

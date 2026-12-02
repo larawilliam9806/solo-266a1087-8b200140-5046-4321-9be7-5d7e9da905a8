@@ -44,17 +44,52 @@ class DeleteOpResolve(BaseModel):
     error: str | None = Field(default=None, max_length=500)
 
 
+class ExpansionCreate(BaseModel):
+    """Submit an in-place capacity expansion for an already-bound PVC.
+
+    ``target_gib`` is the desired final size in GiB and must be strictly
+    larger than the cloud disk's *confirmed* capacity. The service reserves
+    only the delta (target minus confirmed cloud size) in the volume's AZ
+    ledger at acceptance time.
+    """
+
+    target_gib: int = Field(
+        ...,
+        gt=0,
+        le=10240,
+        description="Target PVC/disk capacity in GiB; must exceed the confirmed cloud size.",
+    )
+
+
+class ExpandOpResolve(BaseModel):
+    """Resolve a cloud-disk expansion (first of the two expansion receipts)."""
+
+    outcome: Literal["succeeded", "failed"]
+    error: str | None = Field(default=None, max_length=500)
+
+
+class FsExpandOpResolve(BaseModel):
+    """Resolve the in-Pod filesystem expansion (second receipt)."""
+
+    outcome: Literal["succeeded", "failed"]
+    error: str | None = Field(default=None, max_length=500)
+
+
 class PolicyUpdate(BaseModel):
     """Control the simulated cloud's automatic behaviour for *new* operations.
 
-    ``manual`` (default) means every create/delete operation stays pending
-    until a control-plane resolve request drives its result.
+    ``manual`` (default) means every create/delete/expand operation stays
+    pending until a control-plane resolve request drives its result.
     """
 
     create_mode: Literal["manual", "success", "failure"] = "manual"
     create_delay_seconds: float = Field(default=0.2, ge=0.0, le=300)
     delete_mode: Literal["manual", "success", "failure"] = "manual"
     delete_delay_seconds: float = Field(default=0.1, ge=0.0, le=300)
+    expand_mode: Literal["manual", "success", "failure"] = "manual"
+    expand_delay_seconds: float = Field(default=0.2, ge=0.0, le=300)
+    fs_expand_mode: Literal["manual", "success", "failure"] = "manual"
+    fs_expand_delay_seconds: float = Field(default=0.1, ge=0.0, le=300)
 
 
 class LateSwitchScenarioRequest(BaseModel):
